@@ -38,7 +38,8 @@ upgrade Elasticsearch and Kibana together and review Elastic's upgrade notes.
 | File | Purpose |
 |---|---|
 | `00-namespace.yaml` | Privileged `logging` namespace and demo namespace |
-| `01-create-secrets.sh` | Creates the credentials Secret without writing it to Git |
+| `01-create-secrets.sh` | Optional: creates the credentials Secret from a workstation |
+| `05-secrets-bootstrap.yaml` | In-cluster Job (Argo CD PreSync hook) that generates the credentials Secret |
 | `10-elasticsearch.yaml` | Elasticsearch headless/ClusterIP services, StatefulSet and PDB |
 | `20-es-setup-job.yaml` | Kibana user, Fluent Bit writer role, ILM policy and index template |
 | `30-kibana.yaml` | Kibana Deployment, NodePort Service and PDB |
@@ -90,13 +91,26 @@ kubectl get storageclass
 
 ## Credentials
 
-The credentials are deliberately not stored in Git. Create the Secret once:
+The credentials are deliberately not stored in Git. The `logging-credentials`
+Secret holds the `elastic` superuser password, the `kibana_system` and
+`fluent-bit` Elasticsearch passwords, and the Kibana encryption keys.
+
+`05-secrets-bootstrap.yaml` creates it automatically. Its `secrets-bootstrap` Job
+runs as an Argo CD PreSync hook (or as a normal Job with `kubectl apply -k .`),
+generates random values inside the cluster, and creates the Secret if it is missing.
+If the Secret exists but lacks keys, only the missing keys are added. Check it with:
+
+```bash
+kubectl -n logging logs job/secrets-bootstrap
+```
+
+Alternatively, create the Secret from a workstation before deploying:
 
 ```bash
 ./01-create-secrets.sh
 ```
 
-The Secret is idempotent: rerunning the script does not replace existing passwords.
+Both are idempotent: rerunning them never replaces existing passwords.
 Elasticsearch only reads its bootstrap password on initial cluster data creation,
 so changing passwords means changing the Elasticsearch security state and Secret
 through a controlled rotation process.
@@ -150,11 +164,8 @@ kubectl apply -n argocd \
   -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.3/manifests/install.yaml
 ```
 
-Create the non-Git credential Secret once in the cluster:
-
-```bash
-./01-create-secrets.sh
-```
+No manual credential step is needed: the `secrets-bootstrap` PreSync hook creates
+the `logging-credentials` Secret before the other resources are synced.
 
 Register the repository as a public/private source in Argo CD if required, then
 apply the Application:
@@ -168,6 +179,7 @@ with prune and self-healing.
 
 The sync waves are:
 
+0. PreSync hook: `secrets-bootstrap` creates the credentials Secret
 1. Namespace and supporting base resources
 2. Elasticsearch and storage
 3. Elasticsearch setup Job

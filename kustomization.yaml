@@ -1,11 +1,13 @@
 # Applies the whole logging stack with:  kubectl apply -k .
-# Secrets are NOT listed here. Create them first with ./01-create-secrets.sh.
-# The deploy script does both steps; Argo CD deployments require the script once,
-# before the Application is synced.
+# Secret values are NOT stored here. 05-secrets-bootstrap.yaml generates the
+# logging-credentials Secret inside the cluster (an Argo CD PreSync hook), so
+# Argo CD needs no manual step. ./01-create-secrets.sh remains an optional
+# alternative for creating the Secret from a workstation.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - 00-namespace.yaml
+  - 05-secrets-bootstrap.yaml
   - 10-elasticsearch.yaml
   - 20-es-setup-job.yaml
   - 30-kibana.yaml
