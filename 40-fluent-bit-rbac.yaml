@@ -7,6 +7,9 @@ metadata:
   namespace: logging
   labels:
     app.kubernetes.io/name: fluent-bit
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -14,6 +17,7 @@ metadata:
   name: fluent-bit
   labels:
     app.kubernetes.io/name: fluent-bit
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
 rules:
   - apiGroups: [""]
     resources: ["pods", "namespaces"]

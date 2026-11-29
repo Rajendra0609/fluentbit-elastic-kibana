@@ -14,6 +14,11 @@ kind: ConfigMap
 metadata:
   name: es-setup-script
   namespace: logging
+  labels:
+    app.kubernetes.io/name: elasticsearch
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
 data:
   setup.sh: |
     #!/bin/sh
@@ -73,6 +78,35 @@ data:
           "number_of_replicas": 0,
           "refresh_interval": "1s",
           "index.lifecycle.name": "k8s-logs-retention"
+        },
+        "mappings": {
+          "dynamic": true,
+          "properties": {
+            "@timestamp": {"type": "date"},
+            "cluster": {"type": "keyword"},
+            "environment": {"type": "keyword"},
+            "level": {"type": "keyword"},
+            "message": {
+              "type": "text",
+              "fields": {
+                "keyword": {"type": "keyword", "ignore_above": 512}
+              }
+            },
+            "msg": {
+              "type": "text",
+              "fields": {
+                "keyword": {"type": "keyword", "ignore_above": 512}
+              }
+            },
+            "kubernetes": {
+              "properties": {
+                "namespace_name": {"type": "keyword"},
+                "pod_name": {"type": "keyword"},
+                "container_name": {"type": "keyword"},
+                "host": {"type": "keyword"}
+              }
+            }
+          }
         }
       }
     }' >/dev/null
@@ -84,15 +118,34 @@ kind: Job
 metadata:
   name: es-setup
   namespace: logging
+  labels:
+    app.kubernetes.io/name: elasticsearch
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
 spec:
   # Retries until Elasticsearch is ready, so ordering between manifests does not matter.
-  backoffLimit: 30
+  backoffLimit: 12
+  activeDeadlineSeconds: 600
   template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: elasticsearch
+        app.kubernetes.io/part-of: fluentbit-elastic-kibana
     spec:
       restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: setup
-          image: curlimages/curl:8.10.1
+          image: curlimages/curl:8.23.0
+          imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/scripts/setup.sh"]
           env:
             - name: ELASTIC_PASSWORD
@@ -114,6 +167,13 @@ spec:
             - name: script
               mountPath: /scripts
               readOnly: true
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

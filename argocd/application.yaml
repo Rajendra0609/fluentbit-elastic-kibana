@@ -1,0 +1,32 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: fluentbit-elastic-kibana
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: fluentbit-elastic-kibana
+    app.kubernetes.io/part-of: logging-platform
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Rajendra0609/fluentbit-elastic-kibana.git
+    targetRevision: master
+    path: .
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: logging
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+      allowEmpty: false
+    syncOptions:
+      - CreateNamespace=true
+      - ApplyOutOfSyncOnly=true
+      - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 3m

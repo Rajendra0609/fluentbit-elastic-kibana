@@ -1,12 +1,13 @@
 # Monitoring integration for the EXISTING Prometheus in your prod-observability repo.
 # This is not part of the logging kustomization. Copy the pieces below into:
-#   - scrape_configs in argocd/apps/20-configmap.yaml   (prometheus.yml)
-#   - a new group in argocd/apps/20-alert-rules-configmap.yaml   (alerts.yml)
+#   - scrape_configs in your Prometheus configuration (prometheus.yml)
+#   - a new rule group in your Prometheus alert rules (alerts.yml)
 #
 # Fluent Bit exposes its own pipeline metrics on port 2020:
 #   fluentbit_input_records_total   lines read from container logs
 #   fluentbit_output_proc_records_total   records accepted by Elasticsearch
 #   fluentbit_output_errors_total   failed sends (this is what the alert watches)
+#   fluentbit_output_retries_total  retries after a temporary delivery failure
 ---
 # 1) scrape job (prometheus.yml)
 - job_name: fluent-bit

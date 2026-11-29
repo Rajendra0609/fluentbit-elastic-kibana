@@ -7,6 +7,8 @@ kind: Namespace
 metadata:
   name: logging
   labels:
+    app.kubernetes.io/name: logging
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
     pod-security.kubernetes.io/enforce: privileged
     pod-security.kubernetes.io/audit: privileged
     pod-security.kubernetes.io/warn: privileged

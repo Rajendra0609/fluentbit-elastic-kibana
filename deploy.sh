@@ -3,6 +3,18 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+for command in kubectl openssl curl; do
+  if ! command -v "$command" >/dev/null 2>&1; then
+    echo "Missing required command: $command" >&2
+    exit 1
+  fi
+done
+
+if ! kubectl cluster-info >/dev/null 2>&1; then
+  echo "Cannot reach the Kubernetes cluster. Check kubectl context." >&2
+  exit 1
+fi
+
 echo "1/5 credentials"
 ./01-create-secrets.sh
 

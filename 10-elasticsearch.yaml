@@ -14,6 +14,7 @@ metadata:
   namespace: logging
   labels:
     app.kubernetes.io/name: elasticsearch
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
 spec:
   clusterIP: None
   publishNotReadyAddresses: true
@@ -36,6 +37,7 @@ metadata:
   namespace: logging
   labels:
     app.kubernetes.io/name: elasticsearch
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
 spec:
   selector:
     app.kubernetes.io/name: elasticsearch
@@ -51,9 +53,17 @@ metadata:
   namespace: logging
   labels:
     app.kubernetes.io/name: elasticsearch
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
 spec:
   serviceName: elasticsearch-headless
   replicas: 1
+  podManagementPolicy: Parallel
+  minReadySeconds: 10
+  revisionHistoryLimit: 3
+  updateStrategy:
+    type: RollingUpdate
   selector:
     matchLabels:
       app.kubernetes.io/name: elasticsearch
@@ -61,15 +71,23 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: elasticsearch
+        app.kubernetes.io/part-of: fluentbit-elastic-kibana
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      dnsPolicy: ClusterFirst
+      terminationGracePeriodSeconds: 120
       securityContext:
         runAsUser: 1000
         runAsGroup: 0
         runAsNonRoot: true
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: elasticsearch
-          image: docker.elastic.co/elasticsearch/elasticsearch:9.5.5
+          image: docker.elastic.co/elasticsearch/elasticsearch:9.5.7
+          imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 9200
@@ -104,6 +122,13 @@ spec:
             limits:
               cpu: "2"
               memory: 2Gi
+          startupProbe:
+            tcpSocket:
+              port: 9200
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
           # Use TCP probes. HTTP probes get 401 Unauthorized once security is on,
           # and the kubelet treats that as a failure.
           readinessProbe:
@@ -111,11 +136,15 @@ spec:
               port: 9200
             initialDelaySeconds: 30
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           livenessProbe:
             tcpSocket:
               port: 9200
             initialDelaySeconds: 120
             periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -126,9 +155,26 @@ spec:
   volumeClaimTemplates:
     - metadata:
         name: data
+        labels:
+          app.kubernetes.io/name: elasticsearch
+          app.kubernetes.io/part-of: fluentbit-elastic-kibana
       spec:
         accessModes: ["ReadWriteOnce"]
         # No storageClassName, so the cluster default is used. On k3s this is local-path.
         resources:
           requests:
             storage: 10Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: elasticsearch
+  namespace: logging
+  labels:
+    app.kubernetes.io/name: elasticsearch
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: elasticsearch

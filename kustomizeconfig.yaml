@@ -1,0 +1,11 @@
+nameReference:
+  - kind: ConfigMap
+    fieldSpecs:
+      - kind: DaemonSet
+        path: spec/template/spec/volumes/configMap/name
+
+varReference:
+  - kind: DaemonSet
+    path: spec/template/spec/volumes/configMap/name
+  - kind: DaemonSet
+    path: spec/template/metadata/annotations/checksum-fluent-bit-config

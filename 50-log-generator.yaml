@@ -4,6 +4,14 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: demo
+  labels:
+    app.kubernetes.io/name: demo
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -12,8 +20,19 @@ metadata:
   namespace: demo
   labels:
     app: log-generator
+    app.kubernetes.io/name: log-generator
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
 spec:
   replicas: 2
+  revisionHistoryLimit: 3
+  progressDeadlineSeconds: 300
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
   selector:
     matchLabels:
       app: log-generator
@@ -22,10 +41,23 @@ spec:
       labels:
         app: log-generator
         team: platform
+        app.kubernetes.io/name: log-generator
+        app.kubernetes.io/part-of: fluentbit-elastic-kibana
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: generator
-          image: busybox:1.36
+          image: busybox:1.38.0
+          imagePullPolicy: IfNotPresent
           command:
             - sh
             - -c
@@ -48,3 +80,22 @@ spec:
             limits:
               cpu: 50m
               memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: log-generator
+  namespace: demo
+  labels:
+    app.kubernetes.io/name: log-generator
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: log-generator

@@ -14,6 +14,13 @@ cd "$(dirname "$0")"
 NS=logging
 SECRET=logging-credentials
 
+for command in kubectl openssl; do
+  if ! command -v "$command" >/dev/null 2>&1; then
+    echo "Missing required command: $command" >&2
+    exit 1
+  fi
+done
+
 kubectl apply -f 00-namespace.yaml >/dev/null
 
 if kubectl -n "$NS" get secret "$SECRET" >/dev/null 2>&1; then

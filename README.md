@@ -1,241 +1,323 @@
-# Home-lab logging stack: Fluent Bit, Elasticsearch, Kibana
+# Fluent Bit, Elasticsearch and Kibana on Kubernetes
 
-A working log pipeline on Kubernetes. Fluent Bit collects every container's logs
-on each node, Elasticsearch stores and indexes them, and Kibana searches them in near
-real time. It is built the way a production team would build it, but sized for a
-single home-lab node.
+This repository deploys a production-shaped home-lab log pipeline:
 
-```
-  every node                     logging namespace                       you
- ┌──────────────────────┐      ┌────────────────────────────────┐     ┌────────────┐
- │ app pods ──▶ stdout  │      │  Elasticsearch  (StatefulSet)  │     │            │
- │   /var/log/containers│      │   k8s-logs-YYYY.MM.DD indices  │◀────│  Kibana    │◀── browser
- │          │           │      │   ILM: delete after 7 days     │     │ (Deployment│    :30601
- │   Fluent Bit         │─────▶│                                │     │   :5601)   │
- │   (DaemonSet)        │ HTTP │  es-setup Job (one-time)       │     └────────────┘
- │   tail → kubernetes  │ +auth│   users, roles, ILM, template  │
- │   → modify → es      │      └────────────────────────────────┘
- └──────────────────────┘
+```text
+Container stdout/stderr
+        |
+        v
+Fluent Bit DaemonSet (one pod per node)
+        |
+        v
+Elasticsearch StatefulSet (daily k8s-logs-* indices)
+        |
+        v
+Kibana NodePort / optional Ingress
 ```
 
-## What each file does
+Fluent Bit attaches Kubernetes metadata, promotes JSON application fields, and
+uses an on-disk buffer. Elasticsearch stores and rotates logs through ILM.
+Kibana provides discovery and dashboards.
 
-| File | Kind | Purpose |
-|---|---|---|
-| `00-namespace.yaml` | Namespace | `logging` namespace (privileged, because Fluent Bit reads host logs) |
-| `01-create-secrets.sh` | script | Generates random passwords and encryption keys into one Secret. Never commit them |
-| `10-elasticsearch.yaml` | StatefulSet, Services | Single-node Elasticsearch 8.15.3 with security on and a 10 Gi volume |
-| `20-es-setup-job.yaml` | ConfigMap, Job | Sets up the Kibana user, the Fluent Bit user and role, retention, and the index template |
-| `30-kibana.yaml` | Deployment, Service | Kibana 8.15.3 as the `kibana_system` user, exposed on NodePort 30601 |
-| `40-fluent-bit-rbac.yaml` | SA, ClusterRole, Binding | Read-only access to pods and namespaces, for metadata enrichment |
-| `41-fluent-bit-config.yaml` | ConfigMap | The Fluent Bit pipeline: input, filters, output. Heavily commented |
-| `42-fluent-bit-daemonset.yaml` | DaemonSet | One Fluent Bit agent per node |
-| `50-log-generator.yaml` | Namespace, Deployment | Test app that writes JSON logs every second, so you can watch them arrive |
-| `monitoring/prometheus-fluent-bit.yaml` | snippet | Scrape job and alert for your existing Prometheus. Not applied by kustomize |
-| `kustomization.yaml` | Kustomization | Lists everything to apply |
-| `deploy.sh` | script | Runs everything in order and waits for each step |
+## Pinned releases
+
+| Component | Version |
+|---|---|
+| Elasticsearch | `docker.elastic.co/elasticsearch/elasticsearch:9.5.7` |
+| Kibana | `docker.elastic.co/kibana/kibana:9.5.7` |
+| Fluent Bit | `fluent/fluent-bit:5.2.1` |
+| Setup curl container | `curlimages/curl:8.23.0` |
+| Log generator | `busybox:1.38.0` |
+| Argo CD application example | Argo CD `v3.6.3` compatible |
+
+The Elastic components must use the same major/minor version. When upgrading,
+upgrade Elasticsearch and Kibana together and review Elastic's upgrade notes.
+
+## Repository layout
+
+| File | Purpose |
+|---|---|
+| `00-namespace.yaml` | Privileged `logging` namespace and demo namespace |
+| `01-create-secrets.sh` | Creates the credentials Secret without writing it to Git |
+| `10-elasticsearch.yaml` | Elasticsearch headless/ClusterIP services, StatefulSet and PDB |
+| `20-es-setup-job.yaml` | Kibana user, Fluent Bit writer role, ILM policy and index template |
+| `30-kibana.yaml` | Kibana Deployment, NodePort Service and PDB |
+| `40-fluent-bit-rbac.yaml` | Fluent Bit ServiceAccount and read-only ClusterRole |
+| `42-fluent-bit-daemonset.yaml` | Node log collector and metrics Service |
+| `50-log-generator.yaml` | Restricted test workload and PDB |
+| `60-network-policies.yaml` | Default-deny isolation and explicit logging paths |
+| `config/fluent-bit.conf` | Fluent Bit input, filter and Elasticsearch output |
+| `config/parsers.conf` | Optional plain-text application parser |
+| `argocd/application.yaml` | Argo CD Application manifest |
+| `argocd/kustomization.yaml` | Applies the Argo CD Application |
+| `monitoring/prometheus-fluent-bit.yaml` | Prometheus scrape and alert examples |
+| `kustomization.yaml` | Main Kustomize build |
+| `deploy.sh` | Direct-deployment workflow |
+
+## Primitives used
+
+- Stateful storage for Elasticsearch
+- `vm.max_map_count=262144` prerequisite
+- On-disk Fluent Bit tail database and output buffer
+- Kubernetes metadata filtering and JSON log merging
+- Daily index names with a seven-day ILM delete policy
+- Explicit least-privilege Elasticsearch role
+- Kubernetes PDB, startup/readiness/liveness probes and restricted workload security
+- Default-deny network policies inside the `logging` namespace
+- Kustomize ConfigMap hashing so Fluent Bit restarts when configuration changes
+- Argo CD automated sync, prune and self-healing
 
 ## Prerequisites
 
-- A Kubernetes cluster (k3s, kubeadm, or kind all work) with `kubectl` access.
-- About **4 GB of free RAM** on the node: Elasticsearch takes up to 2 GB, Kibana 1 GB, and Fluent Bit 512 MB.
-- A default StorageClass. On k3s this is `local-path`. Check with `kubectl get storageclass`.
-- `openssl` and `curl` on the machine you run the commands from.
-- **`vm.max_map_count` on every node.** Elasticsearch needs `262144`. Set it on each node, because the pod can be scheduled anywhere: `sudo sysctl -w vm.max_map_count=262144`, and persist it with `echo "vm.max_map_count=262144" | sudo tee /etc/sysctl.d/99-elasticsearch.conf`.
+- Kubernetes cluster and `kubectl` access
+- A default `StorageClass`
+- About 4 GiB free RAM for the default lab sizing
+- `openssl` on the machine running the secret script
+- NetworkPolicy support if isolation is required
 
-## Changes you might need
-
-Nothing needs editing for a typical home lab. Only change these in the cases below.
-
-**Slow hardware.** `deploy.sh` waits up to 10 minutes for Elasticsearch, the setup job,
-and Kibana, and 5 minutes for Fluent Bit. On slow hardware, increase the `--timeout`
-values in `deploy.sh`.
-
-**Non-default cluster DNS domain.** The manifests assume `svc.cluster.local`. If your
-cluster uses a different domain, update the hostname in these two places:
-- `41-fluent-bit-config.yaml`: `Host elasticsearch.logging.svc.cluster.local`
-- `20-es-setup-job.yaml`: the `ES=` URL in the setup script
-
-Kibana uses the short name `elasticsearch`, so it needs no change.
-
-**Elasticsearch heap or memory.** Change these together in `10-elasticsearch.yaml`:
-- `ES_JAVA_OPTS`: set `-Xms` and `-Xmx` to the same value.
-- `resources.limits.memory`: keep it at about twice the heap. For a 2 GB heap, use `4Gi`.
-- `resources.requests.memory`: keep it at or below the limit.
-
-Raising the heap without raising the memory limit gets the pod OOM-killed.
-
-**Elasticsearch volume size.** The `10Gi` in `volumeClaimTemplates` applies only when
-the volume is first created. Changing it later does nothing to an existing install.
-Growing an existing volume requires a StorageClass that allows expansion, and
-`local-path` usually doesn't. For a fresh install, change the value before running
-`deploy.sh`.
-
-**Optional Prometheus integration.** The snippet in `monitoring/` is not needed for the
-logging stack to work. Edit your `prod-observability` repo only if you want Fluent Bit
-metrics and the delivery alert in Alertmanager.
-
----
-
-## Deploy
+Set the Elasticsearch host kernel setting on every node:
 
 ```bash
-cd home-lab-logging
+sudo sysctl -w vm.max_map_count=262144
+echo "vm.max_map_count=262144" | sudo tee /etc/sysctl.d/99-elasticsearch.conf
+```
+
+Check storage:
+
+```bash
+kubectl get storageclass
+```
+
+## Credentials
+
+The credentials are deliberately not stored in Git. Create the Secret once:
+
+```bash
+./01-create-secrets.sh
+```
+
+The Secret is idempotent: rerunning the script does not replace existing passwords.
+Elasticsearch only reads its bootstrap password on initial cluster data creation,
+so changing passwords means changing the Elasticsearch security state and Secret
+through a controlled rotation process.
+
+Read the elastic password:
+
+```bash
+kubectl -n logging get secret logging-credentials \
+  -o jsonpath='{.data.ELASTIC_PASSWORD}' | base64 -d; echo
+```
+
+For real environments, replace this script with External Secrets Operator, Sealed
+Secrets or Vault and remove the local script from the deployment workflow.
+
+## Direct Kubernetes deployment
+
+From the repository root:
+
+```bash
 ./deploy.sh
 ```
 
-This takes 3–6 minutes on first run. Elasticsearch and Kibana start slowly. Kibana may
-restart a few times while it waits for `es-setup` to finish, and that is expected.
+The script checks `kubectl` connectivity, creates credentials, applies the base
+Kustomize build, and waits for Elasticsearch, the setup Job, Kibana and Fluent Bit.
 
-To deploy step by step instead:
+Manual deployment:
 
 ```bash
 ./01-create-secrets.sh
 kubectl apply -k .
-kubectl -n logging get pods -w          # wait for elasticsearch-0, kibana, fluent-bit-*
-kubectl -n logging logs job/es-setup    # should end with "setup complete"
+kubectl -n logging get pods -w
+kubectl -n logging logs job/es-setup
 ```
 
-## Get the password
+Open Kibana:
+
+```text
+http://<node-ip>:30601
+```
+
+Log in with `elastic` and the password read from the Secret.
+
+## Argo CD deployment
+
+The base manifests are separate from the Argo CD Application manifest. Install
+Argo CD in the cluster first, for example:
 
 ```bash
-kubectl -n logging get secret logging-credentials -o jsonpath='{.data.ELASTIC_PASSWORD}' | base64 -d; echo
+kubectl create namespace argocd
+kubectl apply -n argocd \
+  -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.3/manifests/install.yaml
 ```
 
-## Verify each layer, from the bottom up
-
-**1. Elasticsearch is up and secured**
+Create the non-Git credential Secret once in the cluster:
 
 ```bash
-kubectl -n logging port-forward svc/elasticsearch 9200:9200 &
-PW=$(kubectl -n logging get secret logging-credentials -o jsonpath='{.data.ELASTIC_PASSWORD}' | base64 -d)
-curl -s -u elastic:$PW localhost:9200/_cluster/health?pretty
-# "status" should be "green". Single-node clusters run with replicas=0, so green is correct.
-curl -s -u elastic:$PW localhost:9200/_cat/indices?v
+./01-create-secrets.sh
 ```
 
-Without the password, the same request returns `401`. That confirms security is on.
-
-**2. The setup job created its objects**
+Register the repository as a public/private source in Argo CD if required, then
+apply the Application:
 
 ```bash
-curl -s -u elastic:$PW localhost:9200/_security/role/fluent-bit-writer?pretty
-curl -s -u elastic:$PW localhost:9200/_ilm/policy/k8s-logs-retention?pretty
-curl -s -u elastic:$PW localhost:9200/_index_template/k8s-logs?pretty
+kubectl apply -k argocd/
 ```
 
-**3. Fluent Bit is reading logs and sending them**
+In the Argo CD UI, open `fluentbit-elastic-kibana`. Automated sync is enabled,
+with prune and self-healing.
+
+The sync waves are:
+
+1. Namespace and supporting base resources
+2. Elasticsearch and storage
+3. Elasticsearch setup Job
+4. Kibana and Fluent Bit
+5. The demo log generator
+
+The setup Job configures users and retention each time it runs. It is idempotent.
+To rerun it manually:
 
 ```bash
-FB=$(kubectl -n logging get pod -l app.kubernetes.io/name=fluent-bit -o name | head -1)
-kubectl -n logging port-forward "$FB" 2020:2020 &
-curl -s localhost:2020/api/v1/health                 # prints "ok"
-curl -s localhost:2020/api/v1/metrics/prometheus | grep -E "fluentbit_(input_records|output_proc_records|output_errors)_total"
+kubectl -n logging delete job es-setup
+kubectl -n logging apply -k .
 ```
 
-`fluentbit_input_records_total` should go up. `fluentbit_output_errors_total` should stay at 0.
+For GitOps, do not commit `logging-credentials`. The Kubernetes Secret must exist
+before Argo CD sync reaches Elasticsearch.
 
-**4. Logs are in Elasticsearch**
+## Verification
+
+Check workload health:
 
 ```bash
-curl -s -u elastic:$PW "localhost:9200/k8s-logs-*/_search?size=2&pretty" | head -60
+kubectl -n logging get pods
+kubectl -n logging get pvc
+kubectl -n logging rollout status statefulset/elasticsearch
+kubectl -n logging rollout status deployment/kibana
+kubectl -n logging rollout status daemonset/fluent-bit
+kubectl -n logging logs job/es-setup
 ```
 
-**5. Kibana**
+Port-forward Elasticsearch:
 
-1. Open `http://<node-ip>:30601` and log in as `elastic` with the password above.
-2. Go to **Stack Management → Data Views → Create data view**. Set the name and index pattern to `k8s-logs-*`, and the timestamp field to `@timestamp`. Save.
-3. Go to **Analytics → Discover**. Select the `k8s-logs-*` data view.
-4. Set the time picker to **Last 15 minutes**, then click the refresh control and set it to **Refresh every 5 seconds**. New log lines now appear without reloading the page. That is the real-time view.
+```bash
+kubectl -n logging port-forward svc/elasticsearch 9200:9200
+PW=$(kubectl -n logging get secret logging-credentials \
+  -o jsonpath='{.data.ELASTIC_PASSWORD}' | base64 -d)
 
-## Things to try in Discover
+curl -fsS -u elastic:$PW http://127.0.0.1:9200/_cluster/health?pretty
+curl -fsS -u elastic:$PW http://127.0.0.1:9200/_cat/indices?v
+curl -fsS -u elastic:$PW \
+  http://127.0.0.1:9200/_security/role/fluent-bit-writer?pretty
+```
 
-Kibana Query Language (KQL) examples:
+Check Fluent Bit:
+
+```bash
+FB=$(kubectl -n logging get pod -l app.kubernetes.io/name=fluent-bit \
+  -o name | head -1)
+kubectl -n logging port-forward "$FB" 2020:2020
+
+curl -fsS http://127.0.0.1:2020/api/v1/health
+curl -fsS http://127.0.0.1:2020/api/v1/metrics/prometheus |
+  grep -E 'fluentbit_(input_records|output_proc_records|output_errors|output_retries)_total'
+```
+
+In Kibana:
+
+1. Open **Stack Management → Data Views**.
+2. Create `k8s-logs-*`.
+3. Use `@timestamp` as the time field.
+4. Open **Discover** and set the refresh interval.
+
+Useful KQL examples:
 
 ```text
 kubernetes.namespace_name : "demo"
 kubernetes.pod_name : log-generator*
 level : "error"
-level : ("error" or "warn") and kubernetes.namespace_name : "demo"
+level : ("error" or "warn")
 kubernetes.labels.team : "platform"
 ```
 
-Fields come from the Kubernetes filter (`kubernetes.*`), and from the JSON the app wrote
-(`level`, `msg`, `order_id`), because `Merge_Log On` promotes them to top-level fields.
+## Prometheus
 
-To see errors appear in real time, watch `level : error` while the generator runs. It writes an error every tenth line.
+The repository adds a `fluent-bit-metrics` Service. Existing Prometheus can scrape
+`/api/v1/metrics/prometheus` on port `2020`.
 
-## Learn by breaking it
+Use `monitoring/prometheus-fluent-bit.yaml` as a copyable scrape job and alert-rule
+example. The critical output-error alert is based on
+`fluentbit_output_errors_total`.
 
-These exercises teach the most. Each one shows a failure mode you will meet in production.
+## Configuration changes
 
-1. **Stop Elasticsearch, then watch buffering.** Run `kubectl -n logging scale sts/elasticsearch --replicas=0`. Wait 2 minutes, then check `fluentbit_output_retries_total` and the buffer files under `/var/lib/fluent-bit/storage` on the node. Scale back to 1. The logs should arrive with no gap. That is what filesystem buffering is for.
-2. **Read the position database.** Look at `/var/lib/fluent-bit/tail.db` on the node. Then delete the Fluent Bit pod. When it restarts, it resumes at the same offset, so nothing is duplicated or skipped.
-3. **Change the retention.** Edit the ILM `min_age` (for example to `1d`) with `PUT _ilm/policy/k8s-logs-retention`. Note that existing indices keep the policy they had when created, unless you update them.
-4. **Break authentication on purpose.** Change the `fluent-bit` password through the security API, and watch `fluentbit_output_errors_total` climb. This is the alert in `monitoring/prometheus-fluent-bit.yaml` firing.
+Fluent Bit configuration is managed by Kustomize's `configMapGenerator`. Its
+generated name includes the content hash, so the DaemonSet spec changes and
+rolls automatically after Kustomize sync.
+
+To tune Elasticsearch resources, change heap and memory together:
+
+```text
+ES_JAVA_OPTS = -Xms1g -Xmx1g
+memory limit = approximately 2x heap
+```
+
+To change retention, edit the `7d` value in `20-es-setup-job.yaml`, delete and
+recreate the setup Job, then rerun the ILM policy and template. Existing indices
+keep the policy they were created with.
+
+To resize storage, change the volume claim template before initial deployment.
+Changing it later requires StorageClass volume expansion support.
 
 ## Troubleshooting
 
-| Symptom | Likely cause | Check |
-|---|---|---|
-| `elasticsearch-0` crashes with "max virtual memory areas" | `vm.max_map_count` too low on that node | Run `sysctl vm.max_map_count` on every node (see Prerequisites) |
-| `elasticsearch-0` is `Pending` | No default StorageClass, or the PVC can't bind | `kubectl -n logging get pvc`, `kubectl get storageclass` |
-| Kibana logs "Unable to authenticate user kibana_system" | The setup job has not run yet, or the job failed | `kubectl -n logging logs job/es-setup` |
-| `es-setup` keeps restarting | Elasticsearch not ready yet, which is normal for the first few minutes | `kubectl -n logging logs job/es-setup --tail=20` |
-| Fluent Bit logs `401` from Elasticsearch | Wrong `fluent-bit` password, or the role is missing | Compare the secret with the `fluent-bit` user in the security API |
-| Fluent Bit logs `mapper_parsing_exception` | A field type conflict, such as the same field sent as string and number | Check the index mapping, and the `Replace_Dots` setting |
-| No logs in Discover but indices exist | Wrong time range, or the data view does not match `k8s-logs-*` | Widen the time range and check `_cat/indices` |
-| Kibana shows "Please configure encryption key" | Encryption keys missing from the secret | `kubectl -n logging get secret logging-credentials -o yaml` |
-
-General approach: check the **source** first (Fluent Bit metrics), then the **transport**
-(its output errors), then the **sink** (Elasticsearch health), then the **view** (Kibana).
-
-## Re-running the setup job
-
-The Job is one-shot. To apply changes to Elasticsearch security or retention:
-
-```bash
-kubectl -n logging delete job es-setup
-kubectl apply -k .
-```
-
-## Production differences
-
-This lab uses several shortcuts. Here is what real production does instead.
-
-| Lab | Production |
+| Symptom | Check |
 |---|---|
-| 1 Elasticsearch node | At least 3 nodes, with dedicated master, data, and ingest roles |
-| `replicas: 0` | `replicas: 1` at minimum, so losing a node loses no data |
-| TLS off inside the cluster | TLS on HTTP and transport, with certificates from cert-manager |
-| Plain-text passwords in a generated Secret | Sealed Secrets, External Secrets, or Vault, with rotation |
-| Daily indices with a delete-after-7-days ILM | Rollover aliases with hot, warm, and cold tiers, plus snapshots to S3 or MinIO |
-| Kibana on NodePort | Kibana behind an Ingress with TLS and single sign-on |
-| Fluent Bit config as a ConfigMap | Helm chart or Fluent Operator, with a parser per application |
-| No network policies | Default-deny NetworkPolicies, with explicit allows for Fluent Bit → ES → Kibana |
-| Manual setup Job | Terraform or an ECK / Elastic Operator manifest |
+| Elasticsearch is Pending | `kubectl -n logging get pvc` and default StorageClass |
+| `max virtual memory areas` or ES crashes | `vm.max_map_count` on every node |
+| Kibana cannot authenticate | `kubectl -n logging logs job/es-setup` |
+| Fluent Bit returns 401 | Secret password and `fluent-bit-writer` role |
+| No logs in Discover | Time range, data view and `/cat/indices` |
+| Fluent Bit restarts | Pod logs and memory limit |
+| Setup Job fails | Job events and `kubectl -n logging logs job/es-setup` |
+| Network traffic is blocked | Inspect `60-network-policies.yaml` and CoreDNS labels |
 
-**If you want to go further,** install the **Elastic Cloud on Kubernetes (ECK)**
-operator. It is how most companies run Elasticsearch on Kubernetes today. It manages
-TLS, upgrades, and scaling for you. Once this lab makes sense, that is the logical next step.
+General diagnosis order:
 
-## Connect to your existing Prometheus
+1. Source: Fluent Bit input metrics
+2. Transport: Fluent Bit retries and output errors
+3. Sink: Elasticsearch cluster health
+4. View: Kibana data view and time range
 
-1. Copy the `fluent-bit` scrape job from `monitoring/prometheus-fluent-bit.yaml` into
-   `argocd/apps/20-configmap.yaml`.
-2. Copy the `logging-alerts` group into `argocd/apps/20-alert-rules-configmap.yaml`.
-3. Sync with ArgoCD, then reload Prometheus: `curl -X POST http://localhost:9090/-/reload`.
+## Suggested production hardening
 
-Now a Fluent Bit delivery failure goes to Alertmanager, then to Slack and email. That is the same
-path your pod alerts use.
+For a real cluster, keep these changes outside this lab's direct manifests:
+
+- Run at least three Elasticsearch nodes with dedicated roles
+- Enforce HTTP and transport TLS with cert-manager or the Elastic Operator
+- Use an Ingress and TLS for Kibana, plus SSO or Elastic security realms
+- Store credentials in External Secrets, Sealed Secrets or Vault
+- Use data streams or rollover ILM instead of only daily index names
+- Add snapshots to S3, MinIO or another object store
+- Add dedicated hot/warm/cold tiers and replica counts
+- Add a production StorageClass with expansion and backup policies
+- Restrict and test NetworkPolicies in the real CNI
+- Define Alertmanager routing for critical delivery failures
+- Consider the Elastic Cloud on Kubernetes operator for lifecycle management
 
 ## Cleanup
+
+Direct cleanup:
 
 ```bash
 kubectl delete -k .
 kubectl delete namespace demo
-kubectl delete clusterrole fluent-bit
-kubectl delete clusterrolebinding fluent-bit
-# To also remove stored data, delete the PVC:
+```
+
+To also remove the Elasticsearch volume:
+
+```bash
 kubectl -n logging delete pvc data-elasticsearch-0
 ```
+
+The `logging-credentials` Secret is removed when the namespace is deleted.

@@ -7,8 +7,19 @@ metadata:
   namespace: logging
   labels:
     app.kubernetes.io/name: kibana
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
 spec:
   replicas: 1
+  revisionHistoryLimit: 3
+  minReadySeconds: 10
+  progressDeadlineSeconds: 600
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: kibana
@@ -16,20 +27,31 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: kibana
+        app.kubernetes.io/part-of: fluentbit-elastic-kibana
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: kibana
-          image: docker.elastic.co/kibana/kibana:9.5.5
+          image: docker.elastic.co/kibana/kibana:9.5.7
+          imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 5601
           env:
+            - name: SERVER_HOST
+              value: "0.0.0.0"
             - name: ELASTICSEARCH_HOSTS
               value: "http://elasticsearch:9200"
+            - name: TELEMETRY_ENABLED
+              value: "false"
             - name: ELASTICSEARCH_USERNAME
               value: kibana_system
             - name: ELASTICSEARCH_PASSWORD
@@ -61,18 +83,30 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+          startupProbe:
+            httpGet:
+              path: /api/status
+              port: 5601
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /api/status
               port: 5601
             initialDelaySeconds: 60
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
           livenessProbe:
             httpGet:
               path: /api/status
               port: 5601
             initialDelaySeconds: 120
             periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -87,6 +121,7 @@ metadata:
   namespace: logging
   labels:
     app.kubernetes.io/name: kibana
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
 spec:
   type: NodePort
   selector:
@@ -96,3 +131,17 @@ spec:
       port: 5601
       targetPort: 5601
       nodePort: 30601
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kibana
+  namespace: logging
+  labels:
+    app.kubernetes.io/name: kibana
+    app.kubernetes.io/part-of: fluentbit-elastic-kibana
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kibana
